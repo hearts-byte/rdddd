@@ -1,0 +1,195 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.9'}
+      - name: write project
+        run: |
+          mkdir -p app/src/main/java/com/my/reply app/src/main/res/xml
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.my.reply'
+            compileSdk 35
+            defaultConfig { applicationId 'com.my.reply'; minSdk 30; targetSdk 34; versionCode 1; versionName '1' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="ردي">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Helper" android:exported="true"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/helper"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/helper.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+            android:accessibilityEventTypes="typeWindowStateChanged"
+            android:accessibilityFeedbackType="feedbackGeneric"
+            android:accessibilityFlags="flagDefault"
+            android:canRetrieveWindowContent="true"/>
+          EOF
+          cat > app/src/main/java/com/my/reply/Main.java <<'EOF'
+          package com.my.reply;
+          import android.app.Activity;
+          import android.content.*;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+
+          public class Main extends Activity {
+            LinearLayout box; SharedPreferences p;
+            EditText field(String key, String hint, String def) {
+              EditText e = new EditText(this);
+              e.setHint(hint); e.setText(p.getString(key, def));
+              e.setTag(key); box.addView(e); return e;
+            }
+            void button(String t, Runnable r) {
+              Button b = new Button(this); b.setText(t);
+              b.setOnClickListener(v -> r.run()); box.addView(b);
+            }
+            protected void onCreate(Bundle s) {
+              super.onCreate(s);
+              p = getSharedPreferences("s", 0);
+              box = new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(40, 80, 40, 40);
+              EditText key = field("key", "مفتاح Gemini", "");
+              EditText model = field("model", "اسم الموديل", "gemini-3.5-flash-lite");
+              EditText style = field("style", "الصق أمثلة من كلامك (بدون أسرار)", "");
+              CheckBox right = new CheckBox(this); right.setText("رسائلي تظهر على اليمين");
+              right.setChecked(p.getBoolean("right", true)); box.addView(right);
+              button("حفظ", () -> {
+                p.edit().putString("key", key.getText().toString().trim())
+                  .putString("model", model.getText().toString().trim())
+                  .putString("style", style.getText().toString())
+                  .putBoolean("right", right.isChecked()).apply();
+                Toast.makeText(this, "تم", Toast.LENGTH_SHORT).show();
+              });
+              button("تفعيل الخدمة", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+              ScrollView sv = new ScrollView(this); sv.addView(box); setContentView(sv);
+            }
+          }
+          EOF
+          cat > app/src/main/java/com/my/reply/Helper.java <<'EOF'
+          package com.my.reply;
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.*;
+          import android.graphics.*;
+          import android.view.*;
+          import android.view.accessibility.*;
+          import android.widget.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.Scanner;
+          import org.json.*;
+
+          public class Helper extends AccessibilityService {
+            WindowManager wm; Button bubble; ScrollView panel; boolean busy;
+
+            WindowManager.LayoutParams lp(int w, int gravity) {
+              WindowManager.LayoutParams l = new WindowManager.LayoutParams(w, -2,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+              l.gravity = gravity; return l;
+            }
+            protected void onServiceConnected() {
+              wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+              bubble = new Button(this); bubble.setText("رد");
+              bubble.setOnClickListener(v -> ask());
+              wm.addView(bubble, lp(180, Gravity.LEFT | Gravity.CENTER_VERTICAL));
+            }
+            void read(AccessibilityNodeInfo n, StringBuilder out, int width) {
+              if (n == null) return;
+              CharSequence t = n.getText();
+              if (t != null && n.isVisibleToUser() && !n.isEditable() && !n.isPassword()) {
+                Rect r = new Rect(); n.getBoundsInScreen(r);
+                String side = r.centerX() > width / 2 ? "[يمين] " : "[يسار] ";
+                out.append(side).append(t).append('\n');
+              }
+              for (int i = 0; i < n.getChildCount(); i++) read(n.getChild(i), out, width);
+            }
+            void ask() {
+              if (busy) return;
+              close();
+              StringBuilder chat = new StringBuilder();
+              read(getRootInActiveWindow(), chat, getResources().getDisplayMetrics().widthPixels);
+              SharedPreferences p = getSharedPreferences("s", 0);
+              String mine = p.getBoolean("right", true) ? "يمين" : "يسار";
+              String prompt = "هذا نص شاشة محادثة، من الأعلى للأسفل. رسائلي غالباً عليها علامة [" + mine
+                + "] والباقي للطرف الآخر. تجاهل الأزرار والأوقات. افهم الموضوع واقترح 3 ردود قصيرة على آخر كلام "
+                + "(عادي، مزح، جدي) بنفس لهجتي وأسلوبي. أمثلة من كلامي:\n" + p.getString("style", "")
+                + "\nأرجع مصفوفة JSON من 3 نصوص فقط.\nالمحادثة:\n" + chat;
+              busy = true; bubble.setText("...");
+              new Thread(() -> {
+                String[] res; 
+                try { res = call(p, prompt); }
+                catch (Exception e) { res = new String[]{"خطأ: " + e.getMessage()}; }
+                String[] out = res;
+                bubble.post(() -> { busy = false; bubble.setText("رد"); show(out); });
+              }).start();
+            }
+            String[] call(SharedPreferences p, String prompt) throws Exception {
+              URL u = new URL("https://generativelanguage.googleapis.com/v1beta/models/"
+                + p.getString("model", "gemini-3.5-flash-lite") + ":generateContent");
+              HttpURLConnection c = (HttpURLConnection) u.openConnection();
+              c.setConnectTimeout(15000); c.setReadTimeout(30000); c.setDoOutput(true);
+              c.setRequestProperty("Content-Type", "application/json");
+              c.setRequestProperty("x-goog-api-key", p.getString("key", ""));
+              JSONObject body = new JSONObject()
+                .put("contents", new JSONArray().put(new JSONObject().put("parts",
+                  new JSONArray().put(new JSONObject().put("text", prompt)))))
+                .put("generationConfig", new JSONObject().put("responseMimeType", "application/json"));
+              try (OutputStream o = c.getOutputStream()) { o.write(body.toString().getBytes("UTF-8")); }
+              if (c.getResponseCode() != 200) throw new IOException("رمز " + c.getResponseCode());
+              String s = new Scanner(c.getInputStream(), "UTF-8").useDelimiter("\\A").next();
+              JSONArray a = new JSONArray(new JSONObject(s).getJSONArray("candidates").getJSONObject(0)
+                .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text"));
+              String[] r = new String[a.length()];
+              for (int i = 0; i < r.length; i++) r[i] = a.getString(i);
+              return r;
+            }
+            void show(String[] replies) {
+              LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL);
+              l.setBackgroundColor(Color.DKGRAY);
+              for (String text : replies) {
+                Button b = new Button(this); b.setText(text); b.setAllCaps(false);
+                b.setOnClickListener(v -> {
+                  ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                    .setPrimaryClip(ClipData.newPlainText("r", text));
+                  close();
+                });
+                l.addView(b);
+              }
+              Button x = new Button(this); x.setText("إغلاق"); x.setOnClickListener(v -> close()); l.addView(x);
+              panel = new ScrollView(this); panel.addView(l);
+              wm.addView(panel, lp(-1, Gravity.TOP));
+            }
+            void close() { if (panel != null) { wm.removeView(panel); panel = null; } }
+            public void onAccessibilityEvent(AccessibilityEvent e) {}
+            public void onInterrupt() {}
+            public void onDestroy() { close(); if (bubble != null) wm.removeView(bubble); super.onDestroy(); }
+          }
+          EOF
+      - run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: {name: reply-apk, path: app/build/outputs/apk/debug/app-debug.apk}
